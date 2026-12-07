@@ -33,12 +33,18 @@ function saveUserReport(report) {
   localStorage.setItem(STORAGE_KEY, JSON.stringify(existing));
 }
 
-// Live reports: short summaries the log relay reads from players' shared logs (docs/log_relay).
-// Anyone can post to the relay, so every field is checked again here and all text is built from
-// those checked values (render paths escape it too); nothing from the feed is used as Markdown.
-const LIVE_REPORTS_URL = 'https://dekubi-logs.dekubi-ally.workers.dev/api/reports';
+// Live reports and games: the log relay (docs/log_relay) keeps the whitelisted fields of every
+// game session in players' shared logs (and of #/submit reports) in a database and serves them
+// at /api/games and /api/reports. Anyone can post there, so every field is checked again here
+// and all text is built from those checked values (render paths escape it too); nothing from
+// the feed is used as Markdown. When the API is down, the built-in INITIAL_* data still shows.
+const API_BASE = 'https://dekubi-logs.dekubi-ally.workers.dev';
 const KNOWN_SLUGS = { '0400486024DEC000': 'zelda-ocarina-of-time' };
+const TIER_LABELS = { deck: 'Steam Deck', ally: 'Handheld (Ally class)', low: 'Low-spec PC', mid: 'Mid PC', high: 'High-end PC', pc: 'PC' };
 let liveReports = [];
+let liveGames = []; // from /api/games
+const loadedGameIds = new Set();
+const hiddenDuplicates = new Map(); // id -> gameSlug: API rows shown once, as the hand-checked run
 
 const SAFE_FEED_TEXT = /^[A-Za-z0-9 ._+\-\/,:'&]{1,90}$/;
 function feedText(value) {
@@ -46,28 +52,46 @@ function feedText(value) {
   return SAFE_FEED_TEXT.test(v) ? v : '';
 }
 function feedNum(value, min, max) {
+  if (value === null || value === undefined || value === '') return null;
   const n = Number(value);
   return Number.isFinite(n) && n >= min && n <= max ? n : null;
+}
+function feedGameId(value) {
+  const v = String(value ?? '');
+  return /^(?:[0-9A-F]{16}|name-[a-z0-9-]{1,60})$/.test(v) ? v : '';
+}
+function titleSlug(title) {
+  return title.toLowerCase().replace(/[^a-z0-9]+/g, '-').replace(/^-|-$/g, '').slice(0, 60);
+}
+function slugFor(gameId, titleId, title) {
+  return KNOWN_SLUGS[titleId] || titleSlug(title) || gameId.toLowerCase();
 }
 
 function liveToReport(s) {
   if (!s || typeof s !== 'object') return null;
   const titleId = /^[0-9A-F]{16}$/.test(String(s.titleId)) ? String(s.titleId) : '';
+  const gameId = feedGameId(s.gameId) || titleId;
   const title = feedText(s.gameTitle);
   const build = /^v\d{1,2}(\.\d{1,3}){0,2}$/.test(String(s.build)) ? String(s.build) : '';
   const gpu = feedText(s.gpu);
+  const at = Date.parse(String(s.at));
+  if (!gameId || !title || !build || !gpu || !Number.isFinite(at)) return null;
   const nums = {
-    frames: feedNum(s.frames, 1, 1e9), seconds: feedNum(s.seconds, 1, 1e7), avg: feedNum(s.avg, 0, 1000),
-    low1: feedNum(s.low1, 0, 1000), low01: feedNum(s.low01, 0, 1000),
+    frames: feedNum(s.frames, 1, 1e9), seconds: feedNum(s.runSeconds ?? s.seconds, 1, 1e7),
+    avg: feedNum(s.avg, 0, 1000), low1: feedNum(s.low1, 0, 1000), low01: feedNum(s.low01, 0, 1000),
     longestMs: feedNum(s.longestMs, 0, 1e7), over100: feedNum(s.over100, 0, 1e7),
   };
-  const at = Date.parse(String(s.at));
-  if (!titleId || !title || !build || !gpu || Object.values(nums).some((v) => v === null) || !Number.isFinite(at)) {
-    return null;
-  }
+  const session = feedNum(s.sessionSeconds, 0, 1e7);
+  const clean = s.clean === true ? true : s.clean === false ? false : null;
+  const tier = Object.hasOwn(TIER_LABELS, s.tier) ? s.tier : '';
+  const cpu = feedText(s.cpu);
+  const osText = feedText(s.os);
+  const gameVersion = feedText(s.gameVersion);
+  const source = ['log', 'backfill', 'web'].includes(s.source) ? s.source : 'log';
   const os = s.platform === 'linux' ? 'linux' : 'windows';
-  const handheldApu = /\bZ[12]\b|Z1 Extreme|Z2 (Go|Extreme)|PHOENIX/i.test(gpu);
-  const platform = /VANGOGH|Custom GPU 0405|Steam Deck/i.test(gpu) ? 'steam-deck'
+  const hw = `${cpu} ${gpu}`;
+  const handheldApu = tier === 'ally' || /\bZ[12]\b|Z1 Extreme|Z2 (Go|Extreme)|PHOENIX/i.test(hw);
+  const platform = tier === 'deck' || /VANGOGH|Custom GPU 0405|Steam Deck/i.test(hw) ? 'steam-deck'
                  : handheldApu ? (os === 'linux' ? 'linux' : 'rog-ally')
                  : os === 'linux' ? 'linux-pc' : 'windows';
   const driver = feedText(s.driver);
@@ -77,54 +101,151 @@ function liveToReport(s) {
     .slice(0, 10)
     .map(([k, v]) => `\`${k}: ${v}\``)
     .join(', ');
-  const slug = KNOWN_SLUGS[titleId] ||
-    title.toLowerCase().replace(/[^a-z0-9]+/g, '-').replace(/^-|-$/g, '').slice(0, 60) || titleId.toLowerCase();
   const fps = (n) => n.toFixed(1);
+  const hasRun = nums.avg !== null;
+  const status = !hasRun ? (clean === false ? 'Unplayable' : 'Loads')
+               : nums.avg >= 25 && clean !== false ? 'Playable' : 'Runs';
+  const length = session !== null ? `${Math.round(session / 60)} min session` : 'session length unknown';
+  const end = clean === true ? 'closed cleanly' : clean === false ? 'no clean stop (crash or kill)' : 'close not recorded';
+  const lines = [];
+  if (nums.frames !== null && nums.seconds !== null) lines.push(`- **Run summary:** \`${nums.frames} frames\` in \`${nums.seconds} s\``);
+  if (hasRun) lines.push(`- **Average FPS:** \`${fps(nums.avg)} fps\``);
+  if (nums.low1 !== null && nums.low01 !== null) lines.push(`- **1% / 0.1% low:** \`${fps(nums.low1)} fps\` / \`${fps(nums.low01)} fps\``);
+  if (nums.over100 !== null && nums.longestMs !== null) lines.push(`- **Frames >100 ms:** \`${nums.over100}\` (longest frame \`${nums.longestMs} ms\`)`);
+  if (!hasRun) lines.push('- **No run summary:** the game was not played for 30 s or more in this log');
+  lines.push(`- **Session:** ${length}, ${end}`);
+  if (cpu) lines.push(`- **CPU:** \`${cpu}\``);
+  if (tier) lines.push(`- **Device tier:** \`${tier}\``);
+  lines.push(source === 'web'
+    ? '- **Source:** submitted on this website (numbers typed or read from a log by the player, not checked)'
+    : '- **Source:** a shared Dekubi log, read automatically (not checked by hand)');
   return {
-    id: /^live-[a-z0-9-]{4,40}$/.test(String(s.id)) ? String(s.id) : `live-${titleId}-${at}`,
-    gameSlug: slug,
+    id: /^(live|web|bf|kv)-[a-z0-9-]{4,40}$/.test(String(s.id)) ? String(s.id) : `live-${gameId}-${at}`,
+    gameSlug: slugFor(gameId, titleId, title),
+    gameId,
     gameTitle: title,
-    status: nums.avg >= 25 ? 'Playable' : 'Runs',
+    status,
     build,
-    gameVersion: titleId,
+    gameVersion: gameVersion || titleId || '—',
     platform,
     gpu,
+    cpu,
+    tier,
+    clean,
+    avg: nums.avg,
+    frames: nums.frames,
     vram: feedNum(s.ramGb, 1, 512) ? `${feedNum(s.ramGb, 1, 512)} GB RAM` : '—',
     api: 'Vulkan',
     upscaler: '—',
     upscalerQuality: '—',
     frameGen: '—',
-    os: os === 'linux' ? 'Linux' : 'Windows',
+    os: osText || (os === 'linux' ? 'Linux' : 'Windows'),
     driver: driver || '—',
-    author: 'Shared log (automatic)',
+    author: source === 'web' ? 'Website report' : 'Shared log (automatic)',
     verified: false,
     live: true,
     hoursAgo: Math.max(0, (Date.now() - at) / 3.6e6),
-    summary: `${nums.frames.toLocaleString('en-US')} frames in ${nums.seconds} s — ${fps(nums.avg)} fps avg, 1% low ${fps(nums.low1)} fps, ${nums.over100} frames >100 ms.`,
-    whatHappened: `- **Run summary:** \`${nums.frames} frames\` in \`${nums.seconds} s\`\n` +
-      `- **Average FPS:** \`${fps(nums.avg)} fps\`\n` +
-      `- **1% / 0.1% low:** \`${fps(nums.low1)} fps\` / \`${fps(nums.low01)} fps\`\n` +
-      `- **Frames >100 ms:** \`${nums.over100}\` (longest frame \`${nums.longestMs} ms\`)\n` +
-      `- **Source:** a player's shared log, read automatically (not checked by hand)`,
-    howFar: `${nums.seconds} s session.`,
+    summary: hasRun
+      ? `${fps(nums.avg)} fps avg${nums.low1 !== null ? `, 1% low ${fps(nums.low1)} fps` : ''} — ${length}, ${end}.`
+      : `No run summary — ${length}, ${end}.`,
+    whatHappened: lines.join('\n'),
+    howFar: session !== null ? `${length}.` : '—',
     settings: settingText || '—',
   };
 }
 
+function liveToGame(g) {
+  if (!g || typeof g !== 'object') return null;
+  const gameId = feedGameId(g.gameId);
+  const title = feedText(g.title);
+  if (!gameId || !title) return null;
+  const titleId = /^[0-9A-F]{16}$/.test(String(g.titleId)) ? String(g.titleId) : '';
+  return {
+    gameId,
+    titleId,
+    slug: slugFor(gameId, titleId, title),
+    title,
+    reports: feedNum(g.reports, 0, 1e7) ?? 0,
+    runs: feedNum(g.runs, 0, 1e7) ?? 0,
+    bestFps: feedNum(g.bestFps, 0, 1000),
+    medianFps: feedNum(g.medianFps, 0, 1000),
+    crashes: feedNum(g.crashes, 0, 1e7) ?? 0,
+    lastSeen: Number.isFinite(Date.parse(String(g.lastSeen))) ? Date.parse(String(g.lastSeen)) : null,
+    latestBuild: /^v\d{1,2}(\.\d{1,3}){0,2}$/.test(String(g.latestBuild)) ? String(g.latestBuild) : '',
+    latestGameVersion: feedText(g.latestGameVersion),
+  };
+}
+
+// The 8 hand-checked runs in data.js come from the same logs as some backfilled rows: show each once.
+function duplicatesInitial(r) {
+  if (r.avg === null || r.frames === null) return false;
+  const frames = r.frames.toLocaleString('en-US');
+  const avg = `${r.avg.toFixed(1)} fps`;
+  return INITIAL_REPORTS.some((i) => i.gameSlug === r.gameSlug && i.build === r.build &&
+    i.summary.includes(frames) && i.summary.includes(avg));
+}
+
+async function apiGet(path) {
+  const controller = new AbortController();
+  const timer = setTimeout(() => controller.abort(), 6000);
+  try {
+    const reply = await fetch(API_BASE + path, { signal: controller.signal, credentials: 'omit' });
+    if (!reply.ok) return null;
+    return await reply.json();
+  } finally {
+    clearTimeout(timer);
+  }
+}
+
+function mergeLiveReports(rows) {
+  // This browser's own submissions (same id) are already shown with their notes.
+  const known = new Set([...liveReports.map((r) => r.id), ...loadUserReports().map((r) => r.id)]);
+  for (const r of rows.map(liveToReport).filter(Boolean)) {
+    if (duplicatesInitial(r)) hiddenDuplicates.set(r.id, r.gameSlug);
+    else if (!known.has(r.id)) {
+      known.add(r.id);
+      liveReports.push(r);
+    }
+  }
+}
+
 async function loadLiveReports() {
   try {
-    const controller = new AbortController();
-    const timer = setTimeout(() => controller.abort(), 6000);
-    const reply = await fetch(LIVE_REPORTS_URL, { signal: controller.signal, credentials: 'omit' });
-    clearTimeout(timer);
-    if (!reply.ok) return;
-    const data = await reply.json();
-    if (!Array.isArray(data)) return;
-    liveReports = data.slice(0, 150).map(liveToReport).filter(Boolean);
-    if (liveReports.length) render();
+    const [games, reports] = await Promise.all([apiGet('/api/games'), apiGet('/api/reports')]);
+    if (Array.isArray(games)) liveGames = games.slice(0, 1000).map(liveToGame).filter(Boolean);
+    if (Array.isArray(reports)) mergeLiveReports(reports.slice(0, 300));
+    if (liveGames.length || liveReports.length) render();
   } catch {
-    // Offline or the relay is down: the built-in reports still show.
+    // Offline or the relay is down: the built-in games and reports still show.
   }
+}
+
+// A game page whose game has more reports than the newest-300 feed holds loads them all.
+async function loadGameReports(slug) {
+  const game = liveGames.find((g) => g.slug === slug);
+  if (!game || loadedGameIds.has(game.gameId)) return;
+  loadedGameIds.add(game.gameId);
+  const have = liveReports.filter((r) => r.gameId === game.gameId).length;
+  if (have >= game.reports) return;
+  try {
+    const rows = await apiGet(`/api/reports?game=${encodeURIComponent(game.gameId)}`);
+    if (!Array.isArray(rows)) return;
+    mergeLiveReports(rows.slice(0, 200));
+    if (parseHash().path === `/games/${slug}`) render();
+  } catch {
+    // Keep what is shown.
+  }
+}
+
+const SHARED_STATE_TEXT = {
+  shared: 'Numbers shared with everyone',
+  invalid: 'Kept in this browser only (a field was not accepted)',
+  limit: 'Kept in this browser only (daily limit reached)',
+  local: 'Kept in this browser only (report server unreachable)',
+};
+
+function formGameTitle(slug) {
+  return getGamesWithStats().find((g) => g.slug === slug)?.title || slug;
 }
 
 function getAllReports() {
@@ -139,27 +260,32 @@ function getGamesWithStats() {
     byGame.get(r.gameSlug).push(r);
   }
 
-  // Include any custom games submitted by users
+  // Every game the API has seen (shared logs, website reports), then games only this browser knows.
   const knownSlugs = new Set(INITIAL_GAMES.map((g) => g.slug));
   const customGames = [];
-  let liveGames = 0;
-  for (const r of reports) {
-    if (!knownSlugs.has(r.gameSlug) && (!r.live || liveGames++ < 12)) {
-      knownSlugs.add(r.gameSlug);
-      const title = r.gameTitle || r.gameSlug;
-      customGames.push({
-        slug: r.gameSlug,
-        title,
-        publisher: 'Community submitted',
-        version: r.gameVersion || '—',
-        genre: 'Game',
-        palette: ['#134e38', '#091f1a'],
-        tag: r.status.toUpperCase(),
-        recommended: r.settings || 'See community reports below.',
-        cover: makeCoverSvg(title, r.status.toUpperCase(), '#134e38', '#091f1a'),
-      });
-    }
+  const addGame = (slug, title, version, tag, recommended) => {
+    if (knownSlugs.has(slug)) return;
+    knownSlugs.add(slug);
+    customGames.push({
+      slug,
+      title,
+      publisher: 'Seen in shared logs',
+      version: version || '—',
+      genre: 'Game',
+      palette: ['#134e38', '#091f1a'],
+      tag,
+      recommended,
+      cover: makeCoverSvg(title, tag, '#134e38', '#091f1a'),
+    });
+  };
+  for (const g of liveGames) {
+    addGame(g.slug, g.title, g.latestGameVersion || g.titleId, g.runs ? 'SHARED LOGS' : 'NO RUN YET', gameStatsText(g));
   }
+  for (const r of reports) {
+    const title = r.gameTitle || r.gameSlug;
+    addGame(r.gameSlug, title, r.gameVersion, r.status.toUpperCase(), r.settings || 'See community reports below.');
+  }
+  if (customGames.length) customGames.forEach((g) => { if (!liveGames.some((l) => l.slug === g.slug)) g.publisher = 'Community submitted'; });
 
   const allBaseGames = [...customGames, ...INITIAL_GAMES];
 
@@ -177,12 +303,18 @@ function getGamesWithStats() {
       return computeMedianStatus(bReps, 'Untested');
     });
 
+    // The API counts every stored report; the page holds the newest ones (all of them on a game page).
+    const api = liveGames.find((g) => g.slug === game.slug);
+    const liveShown = gameReports.filter((r) => r.live).length +
+      [...hiddenDuplicates.values()].filter((slug) => slug === game.slug).length;
     return {
       ...game,
+      recommended: api && INITIAL_GAMES.some((g) => g.slug === game.slug) && api.runs
+        ? `${game.recommended} · ${gameStatsText(api)}` : game.recommended,
       version: latestReport?.gameVersion || game.version,
       buildHistory,
       status,
-      reportCount: gameReports.length,
+      reportCount: gameReports.length + Math.max(0, (api?.reports ?? 0) - liveShown),
       reports: gameReports,
       latestHoursAgo: latestReport ? latestReport.hoursAgo : Infinity,
       latestPlatform: bestReport ? platformLabel(bestReport.platform) : '—',
@@ -191,6 +323,16 @@ function getGamesWithStats() {
         : '—',
     };
   });
+}
+
+function gameStatsText(g) {
+  const parts = [];
+  if (g.runs) parts.push(`Best ${g.bestFps.toFixed(1)} fps, median ${g.medianFps.toFixed(1)} fps over ${g.runs} shared ${g.runs === 1 ? 'run' : 'runs'}`);
+  else parts.push(`${g.reports} shared ${g.reports === 1 ? 'session' : 'sessions'}, none with a run summary yet`);
+  if (g.latestBuild) parts.push(`latest on Dekubi ${g.latestBuild}`);
+  if (g.crashes) parts.push(`${g.crashes} without a clean stop`);
+  if (g.lastSeen) parts.push(`last seen ${new Date(g.lastSeen).toISOString().slice(0, 10)}`);
+  return parts.join(' · ');
 }
 
 function computeMedianStatus(reports, fallback = 'Untested') {
@@ -716,6 +858,7 @@ function renderReportDetail(reportId) {
           <span class="mono-tag" style="${r.verified ? 'border-color:var(--safe-border);color:var(--safe-text);background:var(--safe-bg)' : ''}">
             ${r.verified ? 'Community report · verified' : 'Community report · not reviewed'}
           </span>
+          ${r.sharedState ? `<span class="mono-tag">${esc(SHARED_STATE_TEXT[r.sharedState] || SHARED_STATE_TEXT.local)}</span>` : ''}
         </div>
         <h1>${esc(game?.title || r.gameSlug)}</h1>
         <p style="margin-top:8px">
@@ -875,13 +1018,14 @@ function renderGameDetail(slug) {
 // --- View: Submit a Report (8-step form matching lichii.zortos.me) ---
 function renderSubmit(params) {
   const preselectedSlug = params.get('game') || INITIAL_GAMES[0].slug;
+  const formGames = getGamesWithStats().slice().sort((a, b) => a.title.localeCompare(b.title));
 
   return `
     <div class="container">
       <div class="page-header">
         <span class="eyebrow">SUBMIT A REPORT</span>
         <h1>How did it run on Dekubi Ally?</h1>
-        <p>Drop your local <code>user/log/eden_log.txt</code> to auto-fill hardware details, or enter your setup manually. Submissions appear live in your browser right away.</p>
+        <p>Drop your local <code>user/log/eden_log.txt</code> to auto-fill hardware details and FPS, or enter your setup manually. The game, versions, OS, CPU / GPU, device and FPS numbers are published for everyone; your notes and handle stay in this browser.</p>
       </div>
 
       <div class="detail-grid">
@@ -895,7 +1039,7 @@ function renderSubmit(params) {
                 <div class="field">
                   <label for="f-game">Game</label>
                   <select id="f-game" name="gameSlug">
-                    ${INITIAL_GAMES.map((g) => `<option value="${esc(g.slug)}" ${g.slug === preselectedSlug ? 'selected' : ''}>${esc(g.title)}</option>`).join('')}
+                    ${formGames.map((g) => `<option value="${esc(g.slug)}" ${g.slug === preselectedSlug ? 'selected' : ''}>${esc(g.title)}</option>`).join('')}
                     <option value="__custom__">Other (enter custom title below)</option>
                   </select>
                 </div>
@@ -959,7 +1103,29 @@ function renderSubmit(params) {
                   <label for="f-driver">GPU Driver</label>
                   <input id="f-driver" name="driver" type="text" value="Adrenalin 25.10.2" />
                 </div>
+                <div class="field">
+                  <label for="f-cpu">CPU</label>
+                  <input id="f-cpu" name="cpu" type="text" placeholder="e.g. AMD Ryzen Z1 Extreme" />
+                </div>
+                <div class="field">
+                  <label for="f-avg">Average FPS (optional)</label>
+                  <input id="f-avg" name="avg" type="number" min="0" max="1000" step="0.1" placeholder="e.g. 58.5" />
+                </div>
+                <div class="field">
+                  <label for="f-low1">1% low FPS (optional)</label>
+                  <input id="f-low1" name="low1" type="number" min="0" max="1000" step="0.1" />
+                </div>
+                <div class="field">
+                  <label for="f-low01">0.1% low FPS (optional)</label>
+                  <input id="f-low01" name="low01" type="number" min="0" max="1000" step="0.1" />
+                </div>
+                <div class="field">
+                  <label for="f-minutes">Session length, minutes (optional)</label>
+                  <input id="f-minutes" name="minutes" type="number" min="0" max="10000" step="1" />
+                </div>
               </div>
+              <input id="f-titleid" name="titleId" type="hidden" value="" />
+              <input id="f-clean" name="clean" type="hidden" value="" />
             </div>
           </div>
 
@@ -1078,9 +1244,10 @@ function renderSubmit(params) {
         <aside class="sticky-col">
           <div class="detected-panel">
             <span class="eyebrow" style="color:var(--safe-text)">NEVER UPLOADED</span>
-            <h4 style="margin-top:6px">Your report is public. Your log isn't.</h4>
+            <h4 style="margin-top:6px">Your numbers are public. Your log isn't.</h4>
             <p>
-              When you drop <code>user/log/eden_log.txt</code>, JavaScript reads only the version, GPU, driver, and OS lines right in your browser. The file is never sent to any server.
+              When you drop <code>user/log/eden_log.txt</code>, JavaScript reads only the version, game, GPU, CPU, driver, OS and run-summary lines right in your browser. The file is never sent to any server.
+              Publishing sends only the game, versions, OS, CPU / GPU, device and FPS numbers; your notes and handle stay in this browser.
             </p>
           </div>
 
@@ -1326,11 +1493,30 @@ function renderPrivacy() {
 // --- Client-Side eden_log.txt Parser ---
 function parseEdenLog(text) {
   const result = {};
-  const lines = text.split(/\r?\n/).slice(0, 250);
+  const all = text.split(/\r?\n/);
+  for (const line of all) {
+    let m;
+    if ((m = /Booting game: ([0-9A-F]{16}) \| (.{1,100}?) \((?:64|32)-bit\)(?: \| (v?[0-9][0-9A-Za-z.]{0,15}))?/.exec(line))) {
+      result.titleId = m[1];
+      result.gameTitle = m[2].trim();
+      result.gameVersion = m[3] || '';
+      result.run = null;
+      result.clean = null;
+    } else if ((m = /Run summary: \d+ frames in (\d+) s, average ([\d.]+) fps, 1% low ([\d.]+) fps, 0\.1% low ([\d.]+) fps/.exec(line))) {
+      result.run = { seconds: Number(m[1]), avg: Number(m[2]), low1: Number(m[3]), low01: Number(m[4]) };
+    } else if (result.titleId && /OnEmulationStopped: Emulation cleanup completed/.test(line)) {
+      result.clean = true;
+    }
+  }
+  const lines = all.slice(0, 250);
   for (const line of lines) {
+    if (!result.cpu) {
+      const m = line.match(/(?:^|\s)CPU(?: model)?\s*[:=]\s*([^|\r\n]{3,70})/i);
+      if (m) result.cpu = m[1].trim();
+    }
     if (!result.build) {
       const m = line.match(/Dekubi(?:\s+Ally)?\s+v?([\d.]+(?:\s*beta)?)/i);
-      if (m) result.build = `v${m[1]}`;
+      if (m) result.build = `v${m[1].replace(/\s*beta$/i, '')}`;
     }
     if (!result.gpu) {
       const m = line.match(/(?:GPU|Device|Renderer)\s*[:=]\s*(.+)/i);
@@ -1438,6 +1624,27 @@ function bindSubmitEvents() {
     if (parsed.gpu) document.getElementById('f-gpu').value = parsed.gpu;
     if (parsed.driver) document.getElementById('f-driver').value = parsed.driver;
     if (parsed.os) document.getElementById('f-os').value = parsed.os;
+    if (parsed.cpu) document.getElementById('f-cpu').value = parsed.cpu;
+    if (parsed.build && BUILDS.includes(parsed.build)) document.getElementById('f-build').value = parsed.build;
+    document.getElementById('f-titleid').value = parsed.titleId || '';
+    document.getElementById('f-clean').value = parsed.clean === true ? '1' : '';
+    if (parsed.gameVersion) document.getElementById('f-gamever').value = parsed.gameVersion;
+    if (parsed.gameTitle) {
+      const select = document.getElementById('f-game');
+      const slug = KNOWN_SLUGS[parsed.titleId] || titleSlug(parsed.gameTitle);
+      if ([...select.options].some((o) => o.value === slug)) select.value = slug;
+      else {
+        select.value = '__custom__';
+        document.getElementById('custom-game-wrap').style.display = 'flex';
+        document.getElementById('f-custom-title').value = parsed.gameTitle;
+      }
+    }
+    if (parsed.run) {
+      document.getElementById('f-avg').value = parsed.run.avg;
+      document.getElementById('f-low1').value = parsed.run.low1;
+      document.getElementById('f-low01').value = parsed.run.low01;
+      document.getElementById('f-minutes').value = Math.round(parsed.run.seconds / 60);
+    }
 
     detectedBox.style.display = 'block';
     detectedBox.innerHTML = `
@@ -1447,6 +1654,8 @@ function bindSubmitEvents() {
         <div>GPU: ${esc(parsed.gpu || 'not detected')}</div>
         <div>Driver: ${esc(parsed.driver || 'not detected')}</div>
         <div>OS: ${esc(parsed.os || 'not detected')}</div>
+        <div>Game: ${esc(parsed.gameTitle || 'not detected')}</div>
+        <div>Run: ${parsed.run ? esc(`${parsed.run.avg} fps avg, 1% low ${parsed.run.low1} fps`) : 'no run summary'}</div>
       </div>
     `;
   };
@@ -1501,7 +1710,7 @@ function bindSubmitEvents() {
 
   // Form submit
   const form = document.getElementById('submit-report-form');
-  form?.addEventListener('submit', (e) => {
+  form?.addEventListener('submit', async (e) => {
     e.preventDefault();
     const fd = new FormData(form);
     const summary = String(fd.get('summary') || '').trim();
@@ -1547,7 +1756,62 @@ function bindSubmitEvents() {
       settings: `${fd.get('api')}, ${fd.get('upscaler')} (${fd.get('upscalerQuality')}), FG: ${fd.get('frameGen')}${feats.length ? ', ' + feats.join(', ') : ''}.`,
     };
 
+    // Shared with everyone: only the whitelisted fields (the relay checks them again). The
+    // headline, notes and handle stay in this browser with the local copy.
+    const numOrNull = (key) => {
+      const v = String(fd.get(key) ?? '').trim();
+      return v === '' ? null : Number(v);
+    };
+    const minutes = numOrNull('minutes');
+    const status = report.status;
+    const platformTier = { 'rog-ally': 'ally', 'legion-go': 'ally', 'msi-claw': 'ally', linux: 'ally', 'steam-deck': 'deck' };
+    const gameTitleText = gameTitle || formGameTitle(gameSlug);
+    const titleIdValue = String(fd.get('titleId') || '');
+    const publicReport = {
+      gameTitle: gameTitleText,
+      titleId: /^[0-9A-F]{16}$/.test(titleIdValue) ? titleIdValue
+        : Object.keys(KNOWN_SLUGS).find((id) => KNOWN_SLUGS[id] === gameSlug) ||
+          liveGames.find((g) => g.slug === gameSlug)?.titleId || '',
+      gameVersion: report.gameVersion,
+      build: report.build,
+      os: report.os,
+      platform: report.platform,
+      cpu: String(fd.get('cpu') || '').trim(),
+      gpu: report.gpu,
+      driver: report.driver,
+      tier: platformTier[report.platform] || 'pc',
+      avg: numOrNull('avg'),
+      low1: numOrNull('low1'),
+      low01: numOrNull('low01'),
+      sessionSeconds: minutes === null ? null : Math.round(minutes * 60),
+      clean: fd.get('clean') === '1' ? true : status === 'Unplayable' ? false : null,
+    };
+    const button = form.querySelector('button[type="submit"]');
+    if (button) {
+      button.disabled = true;
+      button.textContent = 'Publishing…';
+    }
+    let shared = 'local';
+    try {
+      const reply = await fetch(`${API_BASE}/api/reports`, {
+        method: 'POST',
+        headers: { 'content-type': 'application/json' },
+        body: JSON.stringify(publicReport),
+        credentials: 'omit',
+      });
+      const data = await reply.json().catch(() => ({}));
+      if (reply.ok && data.ok) {
+        shared = 'shared';
+        if (/^web-[a-z0-9-]{4,40}$/.test(String(data.id))) report.id = data.id;
+      } else {
+        shared = data.error === 'invalid report' ? 'invalid' : data.error === 'daily limit' ? 'limit' : 'local';
+      }
+    } catch {
+      shared = 'local';
+    }
+    report.sharedState = shared;
     saveUserReport(report);
+    if (shared === 'shared') loadLiveReports();
     navigate(`/reports/${report.id}`);
   });
 }
@@ -1585,6 +1849,7 @@ function render() {
   } else if (path.startsWith('/games/')) {
     const slug = decodeURIComponent(path.slice('/games/'.length));
     app.innerHTML = renderGameDetail(slug);
+    loadGameReports(slug);
   } else if (path === '/submit') {
     app.innerHTML = renderSubmit(params);
     bindSubmitEvents();
