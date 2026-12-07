@@ -46,6 +46,7 @@ export const PLATFORMS = [
 ];
 
 export const BUILDS = [
+  'v3.0.4',
   'v3.0.3',
   'v3.0.2',
   'v3.0.1',
@@ -343,6 +344,17 @@ export const INITIAL_REPORTS = [
 
 // Real release notes from src/yuzu/dekubi/whats-new.md (live GitHub API overrides when reachable)
 export const RELEASES_FALLBACK = [
+  {
+    tag_name: 'V3.0.4',
+    name: 'Dekubi Ally v3.0.4 — Logs Survive a Sudden Close',
+    published_at: '2026-12-07',
+    prerelease: true,
+    html_url: 'https://github.com/Dekubi/Dekubi-Ally/releases/tag/V3.0.4',
+    highlights: [
+      'The log is written to disk every second, so a sudden close (for example when memory runs out on a handheld) still leaves the full log',
+      'Shared logs now send the run summary, so runs appear on this website straight away',
+    ],
+  },
   {
     tag_name: 'V3.0.3',
     name: 'Dekubi Ally v3.0.3 — Safer Video and Frame Presenting',
